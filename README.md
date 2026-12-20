@@ -47,6 +47,21 @@ The `axum`-based API provides the following endpoints:
 *   `GET /v1/evals/:code/sections`: Lists all the section IDs for a given course.
 *   `GET /v1/evals/sid/:sid`: Retrieves a summary for a specific section ID.
 
+Richer read-only endpoints, served from an in-memory snapshot of the dataset that refreshes every 10 minutes (`src/api/data.rs`, `src/api/explore.rs`):
+
+*   `GET /v1/stats`: Site totals, every term with its section count, and a campus-wide aggregate.
+*   `GET /v1/search?q=&limit=`: Courses (matched by code, e.g. `cse101`, or by title), instructors and departments.
+*   `GET /v1/courses/:code`: A course with **every section's raw data**: term, instructor, enrollment, responses, all 11 rating questions, attendance, hours, and expected and received grades. Accepts `CSE|101`, `cse-101` or `cse101`.
+*   `GET /v1/instructors?q=&page=&per_page=`: Instructors with aggregates, most sections first.
+*   `GET /v1/instructors/:id`: An instructor with every section they taught.
+*   `GET /v1/units`: All departments with aggregates.
+*   `GET /v1/units/:id`: A department's courses and instructors, each with aggregates.
+*   `GET /v1/course-stats`: Compact GPA, hours and rating figures for every course, used to rank difficulty campus-wide.
+
+Aggregates include summed raw counts (`actualGrades`, `expectedGrades`, `hours`, `legacyHours`, `attendance`, `ratings`) plus derived `gpa`, `expectedGpa`, `avgHours`, `rating` and `instructorRating`.
+UCSD often reports one "grades received" distribution for a whole course offering and copies it onto every section.
+Identical `(course, term, grades)` reports are therefore grouped (`gradeGroup` on each section) and counted once in every aggregate.
+
 The API requires a private token for access, which is configured as an environment variable in the frontend application.
 
 ## Technologies Used

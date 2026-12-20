@@ -31,7 +31,12 @@ pub async fn authorization_middleware(
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid token".to_string()))?
         .id;
 
-    if let Some(Path(code)) = code {
+    // Only course lookups are counted; other routes also have a single path
+    // parameter (instructor/unit ids, section ids) that is not a course code.
+    let path = request.uri().path();
+    let is_course_route = path.starts_with("/v1/courses/")
+        || (path.starts_with("/v1/evals/") && !path.starts_with("/v1/evals/sid/"));
+    if let (true, Some(Path(code))) = (is_course_route, code) {
         let _ = sqlx::query!(
             "
                 INSERT INTO course_accesses (num, token_id, course_code)

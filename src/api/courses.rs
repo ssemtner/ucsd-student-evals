@@ -8,7 +8,9 @@ use serde_json::json;
 use sqlx::{query_as, Pool, Postgres};
 
 pub fn get_router() -> Router<Pool<Postgres>> {
-    Router::new().route("/", get(search))
+    Router::new()
+        .route("/", get(search))
+        .route("/:code", get(crate::api::explore::course))
 }
 
 #[derive(Deserialize)]
