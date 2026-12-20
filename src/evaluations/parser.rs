@@ -6,92 +6,122 @@ use indicatif::ProgressBar;
 use regex::Regex;
 use reqwest::Client;
 use scraper::{Html, Selector};
-use sqlx::{query, Pool, Postgres};
-use std::ops::Range;
+use sqlx::{Pool, Postgres};
 use tokio::time::Instant;
 
+/// Fetches and saves the evaluations for `sids` in parallel across all sessions.
+/// Returns how many rows were inserted or changed, and which sections failed.
 pub async fn save_evals(
     conn: &Pool<Postgres>,
-    course: &Course,
-    sids: Vec<i32>,
+    sids: Vec<(i32, &Course)>,
     pb: &ProgressBar,
-) -> Result<bool> {
-    let client = common::client()?;
-
-    let mut saved = 0;
-    let mut failures = Vec::new();
-
+) -> Result<(u64, Vec<(i32, anyhow::Error)>)> {
     pb.set_length(sids.len() as u64);
 
-    for sid in &sids {
+    let (saved, failures) = common::run_parallel(sids, pb, |client, (sid, course)| async move {
         let start = Instant::now();
-        let res = get_eval(&client, *sid, course).await;
-        match res {
-            Ok(eval) => {
-                saved += query!(
-                    "
-                    INSERT INTO evaluations (
-                        sid, section_name, course_code, term_id, instructor_id,
-                        enrollment, responses,
-                        class_helped_understanding, assignments_helped_understanding, fair_exams,
-                        timely_feedback, developed_understanding, engaging, communication,
-                        help_opportunities, effective_methods, timeliness, welcoming, materials,
-                        hours, expected_grades, actual_grades
-                    )
-                    VALUES (
-                        $1, $2, $3, $4, $5,
-                        $6, $7,
-                        $8, $9, $10,
-                        $11, $12, $13, $14,
-                        $15, $16, $17, $18, $19,
-                        $20, $21, $22
-                    )
-                ",
-                    eval.sid,
-                    eval.section_name,
-                    eval.course_code,
-                    get_or_create_term_id(conn, eval.term).await?,
-                    get_or_create_instructor_id(conn, eval.instructor).await?,
-                    eval.enrollment,
-                    eval.responses,
-                    &eval.class_helped_understanding[..],
-                    &eval.assignments_helped_understanding[..],
-                    &eval.fair_exams[..],
-                    &eval.timely_feedback[..],
-                    &eval.developed_understanding[..],
-                    &eval.engaging[..],
-                    &eval.communication[..],
-                    &eval.help_opportunities[..],
-                    &eval.effective_methods[..],
-                    &eval.timeliness[..],
-                    &eval.welcoming[..],
-                    &eval.materials[..],
-                    &eval.hours[..],
-                    &eval.expected_grades[..],
-                    &eval.actual_grades[..],
-                )
-                .execute(conn)
-                .await?
-                .rows_affected();
-            }
-            Err(e) => {
-                failures.push((sid, e));
-            }
-        }
-        pb.inc(1);
-        pb.println(format!("Parsed section {} in {:?}", sid, start.elapsed()));
+        let eval = get_eval(&client, sid, course).await?;
+        let saved = upsert_eval(conn, eval).await?;
+        pb.println(format!(
+            "Parsed section {} ({}) in {:?}",
+            sid,
+            course.code,
+            start.elapsed()
+        ));
+        Ok(saved)
+    })
+    .await?;
+
+    let failures = failures
+        .into_iter()
+        .map(|((sid, _), e)| (sid, e))
+        .collect::<Vec<_>>();
+    for (sid, e) in &failures {
+        eprintln!("[-] section {sid} failed: {e:#}");
     }
 
-    if !failures.is_empty() {
-        pb.println(format!("{} failures for {}", failures.len(), course.name));
-        for failure in &failures {
-            pb.println(format!("{:?}", failure));
-        }
-    }
+    Ok((saved.iter().sum(), failures))
+}
 
-    pb.println(format!("Saved {} evaluations for {}", saved, course.name));
-
-    Ok(failures.is_empty())
+/// Inserts the evaluation, or updates the stored one if anything differs.
+/// Returns 1 if a row was inserted or changed, 0 if it was already up to date.
+async fn upsert_eval(conn: &Pool<Postgres>, eval: Evaluation) -> Result<u64> {
+    let term_id = get_or_create_term_id(conn, eval.term).await?;
+    let instructor_id = get_or_create_instructor_id(conn, eval.instructor).await?;
+    Ok(sqlx::query(
+        "
+        INSERT INTO evaluations (
+            sid, section_name, course_code, term_id, instructor_id,
+            enrollment, responses,
+            class_helped_understanding, assignments_helped_understanding, fair_exams,
+            timely_feedback, developed_understanding, engaging, communication,
+            help_opportunities, effective_methods, timeliness, welcoming, materials,
+            hours, expected_grades, actual_grades
+        )
+        VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+            $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
+        )
+        ON CONFLICT (sid) DO UPDATE SET
+            section_name = EXCLUDED.section_name, course_code = EXCLUDED.course_code,
+            term_id = EXCLUDED.term_id, instructor_id = EXCLUDED.instructor_id,
+            enrollment = EXCLUDED.enrollment, responses = EXCLUDED.responses,
+            class_helped_understanding = EXCLUDED.class_helped_understanding,
+            assignments_helped_understanding = EXCLUDED.assignments_helped_understanding,
+            fair_exams = EXCLUDED.fair_exams, timely_feedback = EXCLUDED.timely_feedback,
+            developed_understanding = EXCLUDED.developed_understanding,
+            engaging = EXCLUDED.engaging, communication = EXCLUDED.communication,
+            help_opportunities = EXCLUDED.help_opportunities,
+            effective_methods = EXCLUDED.effective_methods, timeliness = EXCLUDED.timeliness,
+            welcoming = EXCLUDED.welcoming, materials = EXCLUDED.materials,
+            hours = EXCLUDED.hours, expected_grades = EXCLUDED.expected_grades,
+            actual_grades = EXCLUDED.actual_grades
+        WHERE (evaluations.section_name, evaluations.course_code, evaluations.term_id,
+               evaluations.instructor_id, evaluations.enrollment, evaluations.responses,
+               evaluations.class_helped_understanding, evaluations.assignments_helped_understanding,
+               evaluations.fair_exams, evaluations.timely_feedback,
+               evaluations.developed_understanding, evaluations.engaging,
+               evaluations.communication, evaluations.help_opportunities,
+               evaluations.effective_methods, evaluations.timeliness, evaluations.welcoming,
+               evaluations.materials, evaluations.hours, evaluations.expected_grades,
+               evaluations.actual_grades)
+          IS DISTINCT FROM
+              (EXCLUDED.section_name, EXCLUDED.course_code, EXCLUDED.term_id,
+               EXCLUDED.instructor_id, EXCLUDED.enrollment, EXCLUDED.responses,
+               EXCLUDED.class_helped_understanding, EXCLUDED.assignments_helped_understanding,
+               EXCLUDED.fair_exams, EXCLUDED.timely_feedback,
+               EXCLUDED.developed_understanding, EXCLUDED.engaging,
+               EXCLUDED.communication, EXCLUDED.help_opportunities,
+               EXCLUDED.effective_methods, EXCLUDED.timeliness, EXCLUDED.welcoming,
+               EXCLUDED.materials, EXCLUDED.hours, EXCLUDED.expected_grades,
+               EXCLUDED.actual_grades)
+        ",
+    )
+    .bind(eval.sid)
+    .bind(eval.section_name)
+    .bind(eval.course_code)
+    .bind(term_id)
+    .bind(instructor_id)
+    .bind(eval.enrollment)
+    .bind(eval.responses)
+    .bind(eval.class_helped_understanding)
+    .bind(eval.assignments_helped_understanding)
+    .bind(eval.fair_exams)
+    .bind(eval.timely_feedback)
+    .bind(eval.developed_understanding)
+    .bind(eval.engaging)
+    .bind(eval.communication)
+    .bind(eval.help_opportunities)
+    .bind(eval.effective_methods)
+    .bind(eval.timeliness)
+    .bind(eval.welcoming)
+    .bind(eval.materials)
+    .bind(eval.hours)
+    .bind(eval.expected_grades)
+    .bind(eval.actual_grades)
+    .execute(conn)
+    .await?
+    .rows_affected())
 }
 
 async fn get_eval(client: &Client, sid: i32, course: &Course) -> Result<Evaluation> {
@@ -105,7 +135,7 @@ async fn get_eval_html(client: &Client, sid: i32) -> Result<Html> {
     let url = format!(
         "https://academicaffairs.ucsd.edu/Modules/Evals/SET/Reports/SETSummary.aspx?sid={sid}"
     );
-    let res = client.get(url.clone()).send().await?;
+    let res = common::send(client.get(url)).await?;
     let text = res.text().await?;
 
     Ok(Html::parse_document(&text))
@@ -222,11 +252,8 @@ fn parse(html: &Html, sid: i32, course: &Course) -> Result<Evaluation> {
         .unwrap(),
     )?;
 
-    let (hours, materials, scales_range) = parse_hours_materials(html)?;
-
-    let scales = scales_range
-        .map(|i| parse_scale::<6>(html, i))
-        .collect::<Result<Vec<_>>>()?;
+    let questions = Questionnaire::parse(html)?;
+    let scale = |prefix: &str| questions.answers(prefix, &[6]);
 
     Ok(Evaluation {
         sid,
@@ -236,35 +263,23 @@ fn parse(html: &Html, sid: i32, course: &Course) -> Result<Evaluation> {
         instructor: instructor.to_string(),
         enrollment,
         responses,
-        class_helped_understanding: scales[0].clone(),
-        assignments_helped_understanding: scales[1].clone(),
-        fair_exams: scales[2].clone(),
-        timely_feedback: scales[3].clone(),
-        developed_understanding: scales[4].clone(),
-        engaging: scales[5].clone(),
-        communication: scales[6].clone(),
-        help_opportunities: scales[7].clone(),
-        effective_methods: scales[8].clone(),
-        timeliness: scales[9].clone(),
-        welcoming: scales[10].clone(),
-        materials,
-        hours,
+        class_helped_understanding: scale("class sessions")?,
+        assignments_helped_understanding: scale("assignments")?,
+        fair_exams: scale("exams and other assessments")?,
+        timely_feedback: scale("i received timely and helpful feedback")?,
+        developed_understanding: scale("the course developed")?,
+        engaging: scale("the course was intellectually stimulating")?,
+        communication: scale("the instructor effectively communicated")?,
+        help_opportunities: scale("there were sufficient opportunities")?,
+        effective_methods: scale("the instructor incorporated teaching methods")?,
+        timeliness: scale("the instructor arrived on time")?,
+        welcoming: scale("the instructor created a welcoming")?,
+        materials: questions.answers("how often did you attend", &[5])?,
+        // 11 buckets on current forms, 4 on the Fall 2023 form
+        hours: questions.answers("hours per week", &[11, 4])?,
         expected_grades,
         actual_grades,
     })
-}
-
-fn parse_hours_materials(html: &Html) -> Result<(Vec<i32>, Vec<i32>, Range<u32>)> {
-    for long_hours_idx in 14..=20 {
-        if let Ok(hours) = parse_scale::<11>(html, long_hours_idx) {
-            return Ok((hours, parse_scale::<5>(html, long_hours_idx - 1)?, 0..11));
-        }
-    }
-    Ok((
-        parse_scale::<4>(html, 2)?,
-        parse_scale::<5>(html, 1)?,
-        4..15,
-    ))
 }
 
 fn parse_grades_table(html: &Html, selector: Selector) -> Result<Vec<i32>> {
@@ -284,19 +299,62 @@ fn parse_grades_table(html: &Html, selector: Selector) -> Result<Vec<i32>> {
         .collect::<Result<Vec<i32>>>()
 }
 
-fn parse_scale<const N: usize>(html: &Html, index: u32) -> Result<Vec<i32>> {
-    let mut result = vec![0; N];
-    for (i, item) in result.iter_mut().enumerate() {
+/// The questionnaire section, keyed by question text. Forms differ between
+/// terms and course types (e.g. online courses add questions and reorder the
+/// standard ones), so questions are looked up by text rather than position.
+struct Questionnaire {
+    /// (lowercased question text, answer counts per choice)
+    questions: Vec<(String, Vec<i32>)>,
+}
+
+impl Questionnaire {
+    fn parse(html: &Html) -> Result<Self> {
+        let mut questions = Vec::new();
+        for index in 0.. {
+            let selector = Selector::parse(&format!(
+                "#ContentPlaceHolder1_EvalsContentPlaceHolder_rptQuestionnaire_lblQuestionText_{index}"
+            ))
+            .map_err(|e| anyhow!("{e:?}"))?;
+            let Some(text) = html.select(&selector).next() else {
+                break;
+            };
+            let text = text.text().collect::<String>().trim().to_lowercase();
+            questions.push((text, parse_choices(html, index)?));
+        }
+        if questions.is_empty() {
+            return Err(anyhow!("No questionnaire found"));
+        }
+        Ok(Self { questions })
+    }
+
+    /// Answer counts for the first question starting with `prefix`, which must
+    /// have one of the `sizes` numbers of choices.
+    fn answers(&self, prefix: &str, sizes: &[usize]) -> Result<Vec<i32>> {
+        let (text, counts) = self
+            .questions
+            .iter()
+            .find(|(text, _)| text.starts_with(prefix))
+            .ok_or_else(|| anyhow!("No question starting with {prefix:?}"))?;
+        if !sizes.contains(&counts.len()) {
+            return Err(anyhow!(
+                "Question {text:?} has {} choices, expected one of {sizes:?}",
+                counts.len()
+            ));
+        }
+        Ok(counts.clone())
+    }
+}
+
+fn parse_choices(html: &Html, index: usize) -> Result<Vec<i32>> {
+    let mut result = Vec::new();
+    for i in 0.. {
         let selector = Selector::parse(&format!("#ContentPlaceHolder1_EvalsContentPlaceHolder_rptQuestionnaire_rptChoices_{index}_rbSelect_{i}"))
             .map_err(|e| anyhow!("{e:?}"))?;
-        let text: String = html
-            .select(&selector)
-            .next()
-            .ok_or(anyhow!("Could not get scale {index} i={i}"))?
-            .text()
-            .take(1)
-            .collect();
-        *item = text.parse::<i32>()?;
+        let Some(choice) = html.select(&selector).next() else {
+            break;
+        };
+        let text: String = choice.text().take(1).collect();
+        result.push(text.trim().parse::<i32>()?);
     }
     Ok(result)
 }

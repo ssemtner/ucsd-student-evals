@@ -1,7 +1,6 @@
 use crate::common;
 use crate::database::{Course, SectionId};
 use anyhow::{anyhow, Result};
-use futures::{stream, StreamExt};
 use regex::Regex;
 use reqwest::Client;
 use sqlx::{query, query_as, Pool, Postgres};
@@ -12,78 +11,28 @@ pub async fn save_all_sids(conn: &Pool<Postgres>) -> Result<()> {
         .fetch_all(conn)
         .await?;
 
-    let client = common::client()?;
-
     let pb = common::progress_bar(courses.len() as u64);
-    let results = stream::iter(&courses)
-        .map(|course| {
-            let client = &client;
-            let pb = &pb;
-            async move {
-                let start = Instant::now();
-                let res = get_sids(client, course).await;
-                match &res {
-                    Ok(sids) => {
-                        pb.println(format!(
-                            "[+] found {} SIDs for {} in {:?}",
-                            sids.len(),
-                            course.name,
-                            start.elapsed()
-                        ));
-                    }
-                    Err(_) => {
-                        pb.println(format!(
-                            "[-] error in {}: adding to retry queue",
-                            course.name
-                        ));
-                    }
-                };
-                pb.inc(1);
-                (course, res)
-            }
-        })
-        .buffer_unordered(20)
-        .collect::<Vec<_>>()
-        .await;
-
+    let (results, errors) = common::run_parallel(courses.iter().collect(), &pb, |client, course: &Course| {
+        let pb = &pb;
+        async move {
+            let start = Instant::now();
+            let sids = get_sids(&client, course).await?;
+            pb.println(format!(
+                "[+] found {} SIDs for {} in {:?}",
+                sids.len(),
+                course.name,
+                start.elapsed()
+            ));
+            Ok(sids.into_iter().map(move |sid| (course, sid)).collect::<Vec<_>>())
+        }
+    })
+    .await?;
     pb.finish();
 
-    let (sids, errors): (Vec<_>, Vec<_>) = results.into_iter().partition(|(_, res)| res.is_ok());
-    let mut sids = sids
-        .into_iter()
-        .flat_map(|(course, res)| res.unwrap().into_iter().map(move |sid| (course, sid)))
-        .collect::<Vec<_>>();
-    let errors = errors
-        .into_iter()
-        .map(|(course, _)| course)
-        .collect::<Vec<_>>();
-
+    let sids = results.into_iter().flatten().collect::<Vec<_>>();
     println!("Found {} SIDs with {} errors", sids.len(), errors.len());
-
-    if !errors.is_empty() {
-        let mut problems = errors;
-
-        let pb = common::progress_bar(problems.len() as u64);
-
-        while !problems.is_empty() {
-            // try to fix them
-            let mut fixed = Vec::new();
-            for (i, &course) in problems.iter().enumerate() {
-                if let Ok(results) = get_sids(&client, course).await {
-                    fixed.push(i);
-                    sids.extend(results.into_iter().map(|sid| (course, sid)));
-                    pb.println(format!("[+] fixed {}", course.name));
-                    pb.inc(1);
-                }
-            }
-            for i in fixed.into_iter().rev() {
-                problems.remove(i);
-            }
-        }
-        pb.finish();
-        println!("Reduced to {} errors", problems.len());
-
-        println!("Now at {} SIDs", sids.len());
+    for (course, e) in &errors {
+        println!("[-] {}: {e:#}", course.code);
     }
 
     let values = sids
@@ -128,8 +77,8 @@ async fn get_sids(client: &Client, course: &Course) -> Result<Vec<i32>> {
                 format!("{}:::{}", course.code, course.name.replace(" ", "+"))
             ),
             ("ctl00$ctl00$ContentPlaceHolder1$EvalsContentPlaceHolder$btnSubmit", "Search".to_string())
-        ]).send().await?;
-    let text = res.text().await?;
+        ]);
+    let text = common::send(res).await?.text().await?;
 
     let re = Regex::new(r#"window\.open\('SETSummary\.aspx\?sid=([0-9]*?)',"#)?;
     let res = re
