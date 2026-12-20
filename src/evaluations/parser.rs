@@ -253,7 +253,7 @@ fn parse(html: &Html, sid: i32, course: &Course) -> Result<Evaluation> {
     )?;
 
     let questions = Questionnaire::parse(html)?;
-    let scale = |prefix: &str| questions.answers(prefix, &[6]);
+    let scale = |prefixes: &[&str]| questions.answers(prefixes, &[6]);
 
     Ok(Evaluation {
         sid,
@@ -263,20 +263,28 @@ fn parse(html: &Html, sid: i32, course: &Course) -> Result<Evaluation> {
         instructor: instructor.to_string(),
         enrollment,
         responses,
-        class_helped_understanding: scale("class sessions")?,
-        assignments_helped_understanding: scale("assignments")?,
-        fair_exams: scale("exams and other assessments")?,
-        timely_feedback: scale("i received timely and helpful feedback")?,
-        developed_understanding: scale("the course developed")?,
-        engaging: scale("the course was intellectually stimulating")?,
-        communication: scale("the instructor effectively communicated")?,
-        help_opportunities: scale("there were sufficient opportunities")?,
-        effective_methods: scale("the instructor incorporated teaching methods")?,
-        timeliness: scale("the instructor arrived on time")?,
-        welcoming: scale("the instructor created a welcoming")?,
-        materials: questions.answers("how often did you attend", &[5])?,
+        class_helped_understanding: scale(&["class sessions"])?,
+        assignments_helped_understanding: scale(&["assignments"])?,
+        fair_exams: scale(&["exams and other assessments"])?,
+        timely_feedback: scale(&["i received timely and helpful feedback"])?,
+        developed_understanding: scale(&[
+            "the course developed",
+            // MGT form: "...helped me develop my own critical perspectives"
+            "the course helped me develop",
+        ])?,
+        engaging: scale(&["the course was intellectually stimulating"])?,
+        communication: scale(&["the instructor effectively communicated"])?,
+        help_opportunities: scale(&[
+            "there were sufficient opportunities",
+            // MGT form: "There were opportunities offered for me to get help"
+            "there were opportunities",
+        ])?,
+        effective_methods: scale(&["the instructor incorporated teaching methods"])?,
+        timeliness: scale(&["the instructor arrived on time"])?,
+        welcoming: scale(&["the instructor created a welcoming"])?,
+        materials: questions.answers(&["how often did you attend"], &[5])?,
         // 11 buckets on current forms, 4 on the Fall 2023 form
-        hours: questions.answers("hours per week", &[11, 4])?,
+        hours: questions.answers(&["hours per week"], &[11, 4])?,
         expected_grades,
         actual_grades,
     })
@@ -327,14 +335,14 @@ impl Questionnaire {
         Ok(Self { questions })
     }
 
-    /// Answer counts for the first question starting with `prefix`, which must
-    /// have one of the `sizes` numbers of choices.
-    fn answers(&self, prefix: &str, sizes: &[usize]) -> Result<Vec<i32>> {
-        let (text, counts) = self
-            .questions
+    /// Answer counts for the first question starting with one of `prefixes`
+    /// (different forms word some questions differently), which must have one
+    /// of the `sizes` numbers of choices.
+    fn answers(&self, prefixes: &[&str], sizes: &[usize]) -> Result<Vec<i32>> {
+        let (text, counts) = prefixes
             .iter()
-            .find(|(text, _)| text.starts_with(prefix))
-            .ok_or_else(|| anyhow!("No question starting with {prefix:?}"))?;
+            .find_map(|prefix| self.questions.iter().find(|(text, _)| text.starts_with(prefix)))
+            .ok_or_else(|| anyhow!("No question starting with {prefixes:?}"))?;
         if !sizes.contains(&counts.len()) {
             return Err(anyhow!(
                 "Question {text:?} has {} choices, expected one of {sizes:?}",
